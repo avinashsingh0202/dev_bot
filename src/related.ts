@@ -129,8 +129,10 @@ export function stripFreshAgentPrefix(text: string): string {
 /**
  * Cursor follow-up is rejected while the agent is still running.
  * Queue in that case; send immediately for every other reusable status.
+ * `stopped` drops the report — a follow-up would resume the agent.
  */
-export function followupTiming(status: string): "send" | "queue" {
+export function followupTiming(status: string): "send" | "queue" | "drop" {
+  if (status === "stopped") return "drop";
   return status === "agent_running" ? "queue" : "send";
 }
 

@@ -11,6 +11,7 @@
 import { postMessage } from "./clients/chat.js";
 import { sendFollowup } from "./clients/cursor.js";
 import {
+  deletePendingFollowups,
   enqueuePendingFollowup,
   getRequestById,
   linkRequestThread,
@@ -26,6 +27,7 @@ import {
   isRetiredAgentError,
   type RelatedReport,
 } from "./related.js";
+import { halted, stopAgentQuiet } from "./stop.js";
 
 export type RelatedRouteResult = "sent" | "queued" | "agent_gone";
 
@@ -43,20 +45,35 @@ export async function routeRelatedReport(input: {
   replyThread: string;
   reason: string;
 }): Promise<RelatedRouteResult> {
+  const timing = followupTiming(input.request.status);
+  // A stopped request must not take this report. Caller launches a fresh agent.
+  if (timing === "drop" || (await halted(input.request.id))) {
+    return "agent_gone";
+  }
+
   const report: RelatedReport = {
     senderName: input.senderName,
     text: input.text,
   };
-  const timing = followupTiming(input.request.status);
 
   if (timing === "queue") {
     await holdReport(input.request, report);
     await rememberThread(input);
     // The run may have finished between the status check and this insert.
     // Flush now so the report does not wait for a webhook that already ran.
+    // Stop during the insert drops the report instead of resuming the agent.
     const fresh = await getRequestById(input.request.id);
-    if (fresh && followupTiming(fresh.status) === "send" && fresh.agent_id) {
+    if (
+      !fresh ||
+      followupTiming(fresh.status) === "drop" ||
+      (await halted(fresh.id))
+    ) {
+      await deletePendingFollowups(input.request.id);
+      return "agent_gone";
+    }
+    if (followupTiming(fresh.status) === "send" && fresh.agent_id) {
       const flushed = await flushPendingFollowups(fresh);
+      if (await halted(input.request.id)) return "agent_gone";
       if (flushed) {
         if (input.replyThread !== input.request.chat_thread) {
           await postMessage(
@@ -68,6 +85,7 @@ export async function routeRelatedReport(input: {
         return "sent";
       }
     }
+    if (await halted(input.request.id)) return "agent_gone";
     const summary = queuedSummary(input.request);
     await postMessage(input.replyChannel, input.replyThread, summary);
     await notifyOriginalThread(
@@ -86,6 +104,7 @@ export async function routeRelatedReport(input: {
 
   const agentId = input.request.agent_id;
   if (!agentId) return "agent_gone";
+  if (await halted(input.request.id)) return "agent_gone";
 
   try {
     await sendFollowup(
@@ -102,7 +121,12 @@ export async function routeRelatedReport(input: {
       return "agent_gone";
     }
     if (isAgentBusyError(detail)) {
+      if (await halted(input.request.id)) return "agent_gone";
       await holdReport(input.request, report);
+      if (await halted(input.request.id)) {
+        await deletePendingFollowups(input.request.id);
+        return "agent_gone";
+      }
       await rememberThread(input);
       const summary = queuedSummary(input.request);
       await postMessage(input.replyChannel, input.replyThread, summary);
@@ -118,7 +142,21 @@ export async function routeRelatedReport(input: {
     throw err;
   }
 
-  await updateRequest(input.request.id, { status: "agent_running" });
+  // A follow-up resumes a stopped agent. If stop won the race, pause it
+  // again and let the caller start a fresh agent for this report.
+  if (await halted(input.request.id)) {
+    await stopAgentQuiet(agentId);
+    return "agent_gone";
+  }
+  const updated = await updateRequest(
+    input.request.id,
+    { status: "agent_running" },
+    { ifNotStopped: true },
+  );
+  if (!updated) {
+    await stopAgentQuiet(agentId);
+    return "agent_gone";
+  }
   await rememberThread(input);
   const summary = sentSummary(input.request);
   await postMessage(input.replyChannel, input.replyThread, summary);
@@ -144,9 +182,14 @@ export async function routeRelatedReport(input: {
 export async function flushPendingFollowups(
   request: RequestRow,
 ): Promise<boolean> {
+  if (await halted(request.id)) {
+    await deletePendingFollowups(request.id);
+    return false;
+  }
   if (!request.agent_id) return false;
   const pending = await takePendingFollowups(request.id);
   if (pending.length === 0) return false;
+  if (await halted(request.id)) return false;
 
   const reports = pending.map((row) => ({
     senderName: row.sender_name,
@@ -176,6 +219,7 @@ export async function flushPendingFollowups(
       });
       return false;
     }
+    if (await halted(request.id)) return false;
     // Transient failure: put the reports back. The next terminal webhook retries.
     for (const row of pending) {
       await enqueuePendingFollowup({
@@ -188,7 +232,19 @@ export async function flushPendingFollowups(
     return false;
   }
 
-  await updateRequest(request.id, { status: "agent_running" });
+  if (await halted(request.id)) {
+    await stopAgentQuiet(request.agent_id);
+    return false;
+  }
+  const updated = await updateRequest(
+    request.id,
+    { status: "agent_running" },
+    { ifNotStopped: true },
+  );
+  if (!updated) {
+    await stopAgentQuiet(request.agent_id);
+    return false;
+  }
   const summary = `Passed ${reports.length} related report${reports.length === 1 ? "" : "s"} to the same agent.`;
   await postMessage(request.chat_channel, request.chat_thread, summary);
   await logEvent({
@@ -211,7 +267,12 @@ async function holdReport(
     text: report.text,
   });
   // Keep the row inside the related-bug lookback window while it waits.
-  await updateRequest(request.id, { status: request.status });
+  // ifNotStopped so a stale in-memory status cannot overwrite a stop.
+  await updateRequest(
+    request.id,
+    { status: request.status },
+    { ifNotStopped: true },
+  );
 }
 
 async function rememberThread(input: {

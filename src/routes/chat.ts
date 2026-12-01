@@ -17,7 +17,14 @@ import {
 import { postMessage } from "../clients/chat.js";
 import { sendFollowup } from "../clients/cursor.js";
 import { routeRelatedReport } from "../followup.js";
-import { enqueueOrLaunch } from "../queue.js";
+import { cancelQueuedLaunch, drainQueue, enqueueOrLaunch } from "../queue.js";
+import {
+  clearStop,
+  commitStop,
+  halted,
+  requestStop,
+  stopAgentQuiet,
+} from "../stop.js";
 import {
   pickRelatedRequest,
   RELATED_LOOKBACK_MS,
@@ -197,11 +204,21 @@ async function processChatMessage(msg: ParsedChatMessage): Promise<void> {
           );
           return;
         }
-        await sendFollowup(
-          existing.agent_id,
-          `${msg.senderName} says: please retry the previous fix on the same branch`,
-        );
+        // Clear stop before the follow-up. A follow-up resumes a paused
+        // agent, and a finish webhook in flight must be allowed to proceed.
+        // If the resume fails, put the stop back so CI does not start fixing.
+        clearStop(existing.id);
         await updateRequest(existing.id, { status: "agent_running" });
+        try {
+          await sendFollowup(
+            existing.agent_id,
+            `${msg.senderName} says: please retry the previous fix on the same branch`,
+          );
+        } catch (err) {
+          requestStop(existing.id);
+          await updateRequest(existing.id, { status: "stopped" });
+          throw err;
+        }
         const summary = "Retry requested — agent follow-up sent";
         await postMessage(msg.channelId, msg.threadId, summary);
         await logEvent({
@@ -213,7 +230,11 @@ async function processChatMessage(msg: ParsedChatMessage): Promise<void> {
         return;
       }
       if (cmd === "stop") {
-        await updateRequest(existing.id, { status: "stopped" });
+        // Flag first, synchronously, so an in-flight launch or webhook sees
+        // the cancel before this function awaits the database or Cursor.
+        requestStop(existing.id);
+        const cancelledQueued = cancelQueuedLaunch(existing.id);
+        await commitStop(existing);
         const summary = "Stopped";
         await postMessage(msg.channelId, msg.threadId, summary);
         await logEvent({
@@ -221,7 +242,9 @@ async function processChatMessage(msg: ParsedChatMessage): Promise<void> {
           type: "stopped",
           source: "chat",
           summary,
+          payload: { cancelledQueued },
         });
+        await drainQueue();
         return;
       }
       if (cmd === "status") {
@@ -243,11 +266,25 @@ async function processChatMessage(msg: ParsedChatMessage): Promise<void> {
         return;
       }
 
+      // Any other reply would resume a stopped agent. Retry is the way back.
+      if (await halted(existing.id)) {
+        await postMessage(
+          msg.channelId,
+          msg.threadId,
+          "This request is stopped. Reply retry to run it again.",
+        );
+        return;
+      }
+
       if (existing.agent_id) {
         await sendFollowup(
           existing.agent_id,
           `${msg.senderName} says: ${msg.text}`,
         );
+        if (await halted(existing.id)) {
+          await stopAgentQuiet(existing.agent_id);
+          return;
+        }
         await logEvent({
           requestId: existing.id,
           type: "followup",

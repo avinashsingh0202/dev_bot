@@ -104,3 +104,38 @@ export async function sendFollowup(
     );
   }
 }
+
+/**
+ * Pause a running agent. A follow-up would resume it, so callers that send
+ * one after stop must call this again.
+ * 4xx other than auth/rate-limit means the agent is already finished or gone.
+ */
+export async function stopAgent(agentId: string): Promise<void> {
+  const config = loadConfig();
+  const res = await fetch(`${CURSOR_API}/agents/${agentId}/stop`, {
+    method: "POST",
+    headers: {
+      Authorization: authHeader(config.CURSOR_API_KEY),
+    },
+  });
+
+  if (res.ok) return;
+
+  const detail = await res.text().catch(() => "");
+  if (
+    res.status >= 400 &&
+    res.status < 500 &&
+    res.status !== 401 &&
+    res.status !== 403 &&
+    res.status !== 429
+  ) {
+    console.warn(
+      `[cursor] stopAgent ${agentId} not running: ${res.status} ${detail}`.trim(),
+    );
+    return;
+  }
+
+  throw new Error(
+    `Cursor stopAgent failed: ${res.status} ${res.statusText} ${detail}`.trim(),
+  );
+}

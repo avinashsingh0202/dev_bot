@@ -110,6 +110,14 @@ export function planFinishedPullRequest(input: {
   return { action: "clarify" };
 }
 
+/** Pull number from a GitHub PR URL, or null when the URL is not one. */
+export function pullRequestNumberFromUrl(url: string): number | null {
+  const match = url.trim().match(/\/pull\/(\d+)(?:\/|$|\?|#)/i);
+  if (!match) return null;
+  const number = Number(match[1]);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
 /** One-line PR title from the chat prompt. Reused by the Cursor finish path. */
 export function pullRequestTitle(prompt: string): string {
   const oneLine = prompt.replace(/\s+/g, " ").trim() || "change";
@@ -218,6 +226,26 @@ async function findOpenPullRequest(
   const match = pulls.find((pr) => pr.head?.ref === head && pr.number && pr.html_url);
   if (!match?.number || !match.html_url) return null;
   return { number: match.number, htmlUrl: match.html_url };
+}
+
+/**
+ * Close an open PR. Used when stop wins after a PR was created but before
+ * the request accepted it. Same token scope as ensurePullRequest().
+ */
+export async function closePullRequest(pullNumber: number): Promise<void> {
+  const config = loadConfig();
+  const { owner, repo } = parseRepo(config.DEFAULT_REPO);
+  const res = await githubFetch(`/repos/${owner}/${repo}/pulls/${pullNumber}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state: "closed" }),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `GitHub close PR failed: ${res.status} ${res.statusText} ${detail}`.trim(),
+    );
+  }
 }
 
 /**

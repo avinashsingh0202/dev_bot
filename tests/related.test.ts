@@ -162,6 +162,10 @@ describe("followup delivery helpers", () => {
     assert.equal(followupTiming("ci_failed"), "send");
   });
 
+  it("drops a follow-up once the request is stopped", () => {
+    assert.equal(followupTiming("stopped"), "drop");
+  });
+
   it("recognises a retired agent separately from a busy one", () => {
     assert.equal(isRetiredAgentError("Cursor followup failed: 404 Not Found"), true);
     assert.equal(isRetiredAgentError("Cursor followup failed: 400 branch not found"), false);

@@ -303,7 +303,8 @@ export async function updateRequest(
     status: RequestStatus;
     ci_attempts: number;
   }>,
-): Promise<RequestRow> {
+  options?: { ifNotStopped?: boolean },
+): Promise<RequestRow | null> {
   const fields: string[] = [];
   const values: unknown[] = [];
   let i = 1;
@@ -316,12 +317,46 @@ export async function updateRequest(
   fields.push(`updated_at = NOW()`);
   values.push(id);
 
+  // A stop that committed first must win. Callers pass ifNotStopped for any
+  // write that would resume work (agent_running, opening a PR, CI retry).
+  const where = options?.ifNotStopped
+    ? `id = $${i} AND status <> 'stopped'`
+    : `id = $${i}`;
+
   const result = await getPool().query<RequestRow>(
-    `UPDATE requests SET ${fields.join(", ")} WHERE id = $${i} RETURNING *`,
+    `UPDATE requests SET ${fields.join(", ")} WHERE ${where} RETURNING *`,
     values,
   );
-  if (!result.rows[0]) throw new Error(`Request ${id} not found`);
+  if (!result.rows[0]) {
+    if (options?.ifNotStopped) return null;
+    throw new Error(`Request ${id} not found`);
+  }
   return result.rows[0];
+}
+
+/**
+ * Remember a Cursor agent id without changing status.
+ * A launch that returns after stop still needs the id so a late FINISHED
+ * webhook finds the row and does not open a pull request.
+ */
+export async function attachAgent(
+  id: string,
+  agentId: string,
+  branch: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE requests
+     SET agent_id = $2, branch = $3, updated_at = NOW()
+     WHERE id = $1 AND (agent_id IS NULL OR agent_id = $2)`,
+    [id, agentId, branch],
+  );
+}
+
+/** Drop related reports waiting on this request. Stop must not flush them. */
+export async function deletePendingFollowups(requestId: string): Promise<void> {
+  await getPool().query(`DELETE FROM pending_followups WHERE request_id = $1`, [
+    requestId,
+  ]);
 }
 
 export async function countRunningAgents(): Promise<number> {
